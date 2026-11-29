@@ -4547,5 +4547,284 @@ app.delete('/api/teams/:id', async (req, res) => {
         res.status(500).json({ success: false, error: err.message });
     }
 });
+// ============================================================================
+// CREW TOURNAMENT SYSTEM (100% ISOLATED FROM AUCTION & SOLO STATS)
+// ============================================================================
+
+// 1. CREW SCHEMAS
+const CrewTeamSchema = new mongoose.Schema({
+    name: { type: String, required: true, unique: true },
+    logo: { type: String, default: "" },
+    members: [String], // Player names in this Crew
+    createdAt: { type: Date, default: Date.now }
+});
+const CrewTeam = mongoose.models.CrewTeam || mongoose.model('CrewTeam', CrewTeamSchema);
+
+const CrewTournamentSchema = new mongoose.Schema({
+    name: { type: String, required: true },
+    groupCount: { type: Number, default: 2 },
+    groups: [{
+        groupName: String, // e.g., "Group A"
+        teams: [String]    // CrewTeam names assigned to this group
+    }],
+    createdAt: { type: Date, default: Date.now }
+});
+const CrewTournament = mongoose.models.CrewTournament || mongoose.model('CrewTournament', CrewTournamentSchema);
+
+const CrewStandingSchema = new mongoose.Schema({
+    tourId: { type: mongoose.Schema.Types.ObjectId, ref: 'CrewTournament', index: true },
+    group: { type: String, default: "Group A" },
+    participant: String, // CrewTeam name
+    played: { type: Number, default: 0 },
+    wins: { type: Number, default: 0 },
+    draws: { type: Number, default: 0 },
+    losses: { type: Number, default: 0 },
+    gf: { type: Number, default: 0 },
+    ga: { type: Number, default: 0 },
+    points: { type: Number, default: 0 }
+});
+const CrewStanding = mongoose.models.CrewStanding || mongoose.model('CrewStanding', CrewStandingSchema);
+
+const CrewFixtureSchema = new mongoose.Schema({
+    tourId: { type: mongoose.Schema.Types.ObjectId, ref: 'CrewTournament', index: true },
+    group: { type: String, default: "Group A" },
+    stage: { type: String, default: "Group Stage" },
+    type: { type: String, default: "League" }, // "League" or "Knockout"
+    isSubFixture: { type: Boolean, default: false },
+    parentFixtureId: { type: mongoose.Schema.Types.ObjectId, ref: 'CrewFixture', default: null },
+    playerA: String, // Crew A (or Member A if sub-fixture)
+    playerB: String, // Crew B (or Member B if sub-fixture)
+    scoreA: { type: Number, default: 0 },
+    scoreB: { type: Number, default: 0 },
+    status: { type: String, default: "Upcoming" },
+    createdAt: { type: Date, default: Date.now }
+});
+const CrewFixture = mongoose.models.CrewFixture || mongoose.model('CrewFixture', CrewFixtureSchema);
+
+// 2. CREW TEAM ROUTES
+app.post('/api/crew/teams/create', async (req, res) => {
+    try {
+        const { name, logo, members } = req.body;
+        if (!name) return res.status(400).json({ error: "Crew name is required" });
+        const crew = await CrewTeam.create({ name: name.trim(), logo: logo || "", members: members || [] });
+        res.json({ success: true, crew });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/crew/teams/all', async (req, res) => {
+    try {
+        const crews = await CrewTeam.find().sort({ name: 1 });
+        res.json(crews);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/crew/teams/members/:teamName', async (req, res) => {
+    try {
+        const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const crew = await CrewTeam.findOne({ name: new RegExp('^' + escapeRegex(req.params.teamName.trim()) + '$', 'i') });
+        res.json(crew ? crew.members : []);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.delete('/api/crew/teams/:id', async (req, res) => {
+    try {
+        await CrewTeam.findByIdAndDelete(req.params.id);
+        res.json({ success: true });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// 3. CREW TOURNAMENT ROUTES
+app.post('/api/crew/tournaments/create', async (req, res) => {
+    try {
+        const { name, groupCount, groups } = req.body;
+        if (!name || !groups || groups.length === 0) {
+            return res.status(400).json({ error: "Name and Group assignments are required" });
+        }
+
+        const tour = await CrewTournament.create({ name: name.trim(), groupCount, groups });
+
+        // Initialize Standings for every assigned team in its specific group
+        const standingDocs = [];
+        for (const g of groups) {
+            for (const teamName of g.teams) {
+                standingDocs.push({
+                    tourId: tour._id,
+                    group: g.groupName,
+                    participant: teamName
+                });
+            }
+        }
+        if (standingDocs.length > 0) {
+            await CrewStanding.insertMany(standingDocs);
+        }
+
+        res.json({ success: true, tour });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/crew/tournaments/all', async (req, res) => {
+    try {
+        const tours = await CrewTournament.find().sort({ createdAt: -1 });
+        res.json(tours);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.delete('/api/crew/tournaments/:id', async (req, res) => {
+    try {
+        const tourId = req.params.id;
+        await CrewTournament.findByIdAndDelete(tourId);
+        await CrewFixture.deleteMany({ tourId });
+        await CrewStanding.deleteMany({ tourId });
+        res.json({ success: true, message: "Crew Tournament deleted completely." });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// 4. CREW FIXTURES & SCORE ROUTES
+app.post('/api/crew/fixtures/create', async (req, res) => {
+    try {
+        const { tourId, group, stage, type, isSubFixture, parentFixtureId, playerA, playerB } = req.body;
+        if (!tourId || !playerA || !playerB) return res.status(400).json({ error: "Missing required fields" });
+
+        const fix = await CrewFixture.create({
+            tourId,
+            group: group || "Group A",
+            stage: stage || "Group Stage",
+            type: type || "League",
+            isSubFixture: Boolean(isSubFixture),
+            parentFixtureId: parentFixtureId || null,
+            playerA,
+            playerB,
+            status: "Upcoming"
+        });
+        res.json({ success: true, fix });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/crew/fixtures/:tourId', async (req, res) => {
+    try {
+        const matches = await CrewFixture.find({ tourId: req.params.tourId }).sort({ createdAt: -1 });
+        res.json(matches);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.put('/api/crew/fixtures/update-score/:id', async (req, res) => {
+    try {
+        const { scoreA, scoreB, stage } = req.body;
+        const fix = await CrewFixture.findById(req.params.id);
+        if (!fix) return res.status(404).json({ error: "Fixture not found" });
+
+        if (fix.status === "Completed") {
+            return res.status(400).json({ error: "Match already completed. Delete & recreate to edit." });
+        }
+
+        const sA = Number(scoreA) || 0;
+        const sB = Number(scoreB) || 0;
+        if (stage) fix.stage = stage;
+        fix.scoreA = sA;
+        fix.scoreB = sB;
+        fix.status = "Completed";
+        await fix.save();
+
+        // Update Group Standings ONLY if it's a main Team Match AND NOT a Knockout
+        if (!fix.isSubFixture && fix.type !== "Knockout") {
+            const updateTeamStanding = async (teamName, myS, oppS) => {
+                const win = myS > oppS ? 1 : 0;
+                const draw = myS === oppS ? 1 : 0;
+                const loss = myS < oppS ? 1 : 0;
+                const pts = (win * 3) + (draw * 1);
+
+                await CrewStanding.findOneAndUpdate(
+                    { tourId: fix.tourId, participant: teamName, group: fix.group },
+                    { $inc: { played: 1, wins: win, draws: draw, losses: loss, gf: myS, ga: oppS, points: pts } },
+                    { upsert: true }
+                );
+            };
+            await updateTeamStanding(fix.playerA, sA, sB);
+            await updateTeamStanding(fix.playerB, sB, sA);
+        }
+
+        res.json({ success: true, message: "Crew match score saved!" });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.delete('/api/crew/fixtures/:id', async (req, res) => {
+    try {
+        const id = req.params.id;
+        await CrewFixture.findByIdAndDelete(id);
+        await CrewFixture.deleteMany({ parentFixtureId: id }); // Delete child member clashes too
+        res.json({ success: true });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// 5. CREW STANDINGS, RECALCULATE & GOLDEN BOOT
+app.get('/api/crew/standings/:tourId', async (req, res) => {
+    try {
+        const data = await CrewStanding.find({ tourId: req.params.tourId });
+        res.json(data);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/crew/recalculate/:tourId', async (req, res) => {
+    try {
+        const { tourId } = req.params;
+        const tour = await CrewTournament.findById(tourId);
+        if (!tour) return res.status(404).json({ error: "Tour not found" });
+
+        // Reset standings based on initial assigned groups
+        await CrewStanding.deleteMany({ tourId });
+        const initDocs = [];
+        for (const g of tour.groups) {
+            for (const tName of g.teams) {
+                initDocs.push({ tourId, group: g.groupName, participant: tName });
+            }
+        }
+        if (initDocs.length > 0) await CrewStanding.insertMany(initDocs);
+
+        // Apply completed main league matches
+        const matches = await CrewFixture.find({ tourId, status: "Completed", isSubFixture: false, type: { $ne: "Knockout" } });
+        for (const m of matches) {
+            const updateTeam = async (name, g1, g2) => {
+                const w = g1 > g2 ? 1 : 0, d = g1 === g2 ? 1 : 0, l = g1 < g2 ? 1 : 0;
+                await CrewStanding.findOneAndUpdate(
+                    { tourId, participant: name, group: m.group },
+                    { $inc: { played: 1, wins: w, draws: d, losses: l, gf: g1, ga: g2, points: (w * 3) + d } },
+                    { upsert: true }
+                );
+            };
+            await updateTeam(m.playerA, m.scoreA, m.scoreB);
+            await updateTeam(m.playerB, m.scoreB, m.scoreA);
+        }
+        res.json({ success: true, message: "Crew Points Table rebuilt cleanly!" });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/crew/goals/:tourId', async (req, res) => {
+    try {
+        const subMatches = await CrewFixture.find({ tourId: req.params.tourId, status: "Completed", isSubFixture: true });
+        const goalMap = {};
+        for (const m of subMatches) {
+            if (m.playerA) goalMap[m.playerA] = (goalMap[m.playerA] || 0) + (Number(m.scoreA) || 0);
+            if (m.playerB) goalMap[m.playerB] = (goalMap[m.playerB] || 0) + (Number(m.scoreB) || 0);
+        }
+        const crews = await CrewTeam.find().lean();
+        const players = await Player.find({}, 'name image').lean();
+
+        const leaderboard = Object.entries(goalMap).map(([name, goals]) => {
+            const crewObj = crews.find(c => c.members.includes(name));
+            const pObj = players.find(p => p.name.toLowerCase() === name.toLowerCase());
+            return {
+                name,
+                goals,
+                image: pObj ? pObj.image : "",
+                crewName: crewObj ? crewObj.name : "Crew Member",
+                crewLogo: crewObj ? crewObj.logo : ""
+            };
+        }).sort((a, b) => b.goals - a.goals);
+
+        res.json(leaderboard);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`Admin Server running on ${PORT}`));
