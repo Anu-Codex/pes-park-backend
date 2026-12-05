@@ -4826,5 +4826,51 @@ app.get('/api/crew/goals/:tourId', async (req, res) => {
         res.json(leaderboard);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// Register a player from the global DB into an ongoing tournament
+app.put('/api/smart/register-player', async (req, res) => {
+    try {
+        const { tourId } = req.body;
+        const cleanName = req.body.playerName ? req.body.playerName.trim() : "";
+
+        if (!tourId || !cleanName) {
+            return res.status(400).json({ error: "Tournament ID and Player Name are required." });
+        }
+
+        const tour = await Tournament.findById(tourId);
+        if (!tour) {
+            return res.status(404).json({ error: "Tournament not found." });
+        }
+
+        // Case-insensitive duplicate check
+        const alreadyInTour = (tour.participants || []).some(
+            p => p.trim().toLowerCase() === cleanName.toLowerCase()
+        );
+        if (alreadyInTour) {
+            return res.status(400).json({ error: `${cleanName} is already registered in ${tour.name}.` });
+        }
+
+        // 1. Add player to Tournament participants (enables Fixture creation)
+        tour.participants.push(cleanName);
+        await tour.save();
+
+        // 2. Create 0-point Standing entry if missing (appears in Points Table)
+        const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const existingStanding = await Standing.findOne({
+            tourId,
+            participant: new RegExp('^' + escapeRegex(cleanName) + '$', 'i')
+        });
+
+        if (!existingStanding) {
+            await Standing.create({ tourId, participant: cleanName });
+        }
+
+        res.json({
+            success: true,
+            message: `${cleanName} added to ${tour.name}! They are now in the Points Table and Fixture list.`
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`Admin Server running on ${PORT}`));
